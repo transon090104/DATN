@@ -1,0 +1,257 @@
+#define BLYNK_TEMPLATE_ID "TMPL6zgtbBhwm"
+#define BLYNK_TEMPLATE_NAME "Robot hut bui tu hanh"
+#define BLYNK_AUTH_TOKEN "n2QKpTxHgq3Lma_xilA1vOJzQGIUO_P9"
+#define BLYNK_PRINT Serial
+#include "esp_camera.h"
+#include <WiFi.h>
+#include "esp_http_server.h"
+#include <BlynkSimpleEsp32.h>
+#define PWDN_GPIO_NUM 32
+#define RESET_GPIO_NUM -1
+#define XCLK_GPIO_NUM 0
+#define SIOD_GPIO_NUM 26
+#define SIOC_GPIO_NUM 27
+#define Y9_GPIO_NUM 35
+#define Y8_GPIO_NUM 34
+#define Y7_GPIO_NUM 39
+#define Y6_GPIO_NUM 36
+#define Y5_GPIO_NUM 21
+#define Y4_GPIO_NUM 19
+#define Y3_GPIO_NUM 18
+#define Y2_GPIO_NUM 5
+#define VSYNC_GPIO_NUM 25
+#define HREF_GPIO_NUM 23
+#define PCLK_GPIO_NUM 22
+#define RXD2 14
+#define TXD2 15
+char ssid[] = "redmi";
+char pass[] = "00000000";
+httpd_handle_t camera_httpd = NULL;
+bool isBatteryLowState = false;
+bool isBatteryCriticalState = false;
+bool isDockingState = false;
+static esp_err_t capture_handler(httpd_req_t *req) {
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "X-Docking", isDockingState ? "1" : "0");
+  esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+  return res;
+}
+static esp_err_t cmd_handler(httpd_req_t *req) {
+  char query[32];
+  char val[8];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    if (httpd_query_key_value(query, "c", val, sizeof(val)) == ESP_OK) {
+      char c = val[0];
+      if (c == 'D') {
+        isDockingState = true;
+        Blynk.virtualWrite(V5, 1);
+      } else if (c == 'd' || c == 'X' || c == 'm') {
+        isDockingState = false;
+        Blynk.virtualWrite(V5, 0);
+        if (c == 'X' || c == 'm') Blynk.virtualWrite(V0, 0);
+      }
+      Serial2.print(c);
+      httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+      httpd_resp_send(req, "OK", 2);
+      return ESP_OK;
+    }
+  }
+  httpd_resp_send_404(req);
+  return ESP_FAIL;
+}
+void startCameraServer() {
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.server_port = 80;
+  httpd_uri_t capture_uri = {
+    .uri = "/",
+    .method = HTTP_GET,
+    .handler = capture_handler,
+    .user_ctx = NULL
+  };
+  httpd_uri_t cmd_uri = {
+    .uri = "/cmd",
+    .method = HTTP_GET,
+    .handler = cmd_handler,
+    .user_ctx = NULL
+  };
+  if (httpd_start(&camera_httpd, &config) == ESP_OK) {
+    httpd_register_uri_handler(camera_httpd, &capture_uri);
+    httpd_register_uri_handler(camera_httpd, &cmd_uri);
+  }
+}
+BLYNK_WRITE(V0) {
+  if (param.asInt() == 1) {
+    isDockingState = false;
+    Blynk.virtualWrite(V5, 0);
+    Serial2.print('M');
+    Blynk.virtualWrite(V4, "[LENH] Da BAT robot\n");
+  } else {
+    isDockingState = false;
+    Blynk.virtualWrite(V5, 0);
+    Serial2.print('m');
+    Blynk.virtualWrite(V4, "[LENH] Da TAT robot\n");
+  }
+}
+BLYNK_WRITE(V1) {
+  if (param.asInt() == 1) {
+    Blynk.virtualWrite(V10, 0);
+    Serial2.print('W');
+    Blynk.virtualWrite(V4, "[LENH] Che do Zigzag (Da tat Bam tuong)\n");
+  } else {
+    Serial2.print('w');
+    Blynk.virtualWrite(V4, "[LENH] Tat Zigzag -> Che do Tu do\n");
+  }
+}
+BLYNK_WRITE(V10) {
+  if (param.asInt() == 1) {
+    Blynk.virtualWrite(V1, 0);
+    Serial2.print('T');
+    Blynk.virtualWrite(V4, "[LENH] Che do Bam tuong (Da tat Zigzag)\n");
+  } else {
+    Serial2.print('t');
+    Blynk.virtualWrite(V4, "[LENH] Tat Bam tuong -> Che do Tu do\n");
+  }
+}
+BLYNK_WRITE(V3) {
+  if (param.asInt() == 1) {
+    Serial2.print('U');
+    Blynk.virtualWrite(V4, "[LENH] Che do toc do THU CONG\n");
+  } else {
+    Serial2.print('u');
+    Blynk.virtualWrite(V4, "[LENH] Che do toc do TU DONG\n");
+  }
+}
+BLYNK_WRITE(V5) {
+  if (param.asInt() == 1) {
+    isDockingState = true;
+    Serial2.print('D');
+    Blynk.virtualWrite(V4, "[LENH] Quay ve tram sac\n");
+  } else {
+    isDockingState = false;
+    Serial2.print('d');
+    Blynk.virtualWrite(V4, "[LENH] Huy quay ve tram sac\n");
+  }
+}
+BLYNK_WRITE(V6) {
+  int spdPct = constrain(param.asInt(), 0, 100);
+  Serial2.print('S');
+  Serial2.println(spdPct);
+}
+BLYNK_WRITE(V7) {
+  int vacPct = constrain(param.asInt(), 0, 100);
+  Serial2.print('P');
+  Serial2.println(vacPct);
+}
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, RXD2, TXD2);
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 10000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  if (psramFound()) {
+    config.frame_size = FRAMESIZE_QVGA;
+    config.jpeg_quality = 12;
+    config.fb_count = 1;
+  } else {
+    config.frame_size = FRAMESIZE_QQVGA;
+    config.jpeg_quality = 15;
+    config.fb_count = 1;
+  }
+  if (esp_camera_init(&config) != ESP_OK) {
+    Serial.println("Camera init failed");
+    return;
+  }
+  WiFi.begin(ssid, pass);
+  WiFi.setSleep(false);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.print("IP: http://");
+  Serial.println(WiFi.localIP());
+  startCameraServer();
+  Blynk.config(BLYNK_AUTH_TOKEN);
+  if (Blynk.connect(5000)) {
+    Blynk.virtualWrite(V4, "--- HE THONG DA KHOI DONG ---\n");
+  }
+}
+void loop() {
+  Blynk.run();
+  if (Serial2.available()) {
+    String data = Serial2.readStringUntil('\n');
+    data.trim();
+    if (data == "D1") {
+      isDockingState = true;
+      Blynk.virtualWrite(V5, 1);
+    } else if (data == "D0") {
+      isDockingState = false;
+      Blynk.virtualWrite(V5, 0);
+      Blynk.virtualWrite(V0, 0);
+      Blynk.virtualWrite(V4, "[TRAM SAC] Da toi tram sac!\n");
+    } else if (data.startsWith("B")) {
+      String payload = data.substring(1);
+      int idx1 = payload.indexOf(',');
+      int idx2 = payload.indexOf(',', idx1 + 1);
+      int batteryPct = payload.toInt();
+      if (idx1 > 0 && idx2 > idx1) {
+        batteryPct = payload.substring(0, idx1).toInt();
+        float busVolt = payload.substring(idx1 + 1, idx2).toFloat();
+        float currMa = payload.substring(idx2 + 1).toFloat();
+        Blynk.virtualWrite(V8, busVolt);
+        Blynk.virtualWrite(V9, currMa);
+      }
+      Blynk.virtualWrite(V2, batteryPct);
+      if (batteryPct <= 10) {
+        isDockingState = false;
+        Blynk.virtualWrite(V0, 0);
+        Blynk.virtualWrite(V5, 0);
+        if (!isBatteryCriticalState) {
+          Blynk.virtualWrite(V4, ">>> [NGUY HIEM] PIN CAN KIET (<10%). TAT HE THONG!\n");
+          Blynk.logEvent("battery_critical", "Nguy hiem: Pin duoi 10%. Robot da dung hoan toan!");
+          isBatteryCriticalState = true;
+        }
+      } else if (batteryPct <= 20) {
+        if (!isBatteryLowState) {
+          Blynk.virtualWrite(V4, ">>> [CANH BAO] PIN YEU (<20%). DANG TIM TRAM SAC!\n");
+          Blynk.logEvent("battery_low", "Canh bao: Pin duoi 20%. Robot dang quay ve tram sac.");
+          isBatteryLowState = true;
+        }
+        isBatteryCriticalState = false;
+      } else {
+        if (isBatteryLowState || isBatteryCriticalState) {
+          Blynk.virtualWrite(V4, "--- ROBOT DA HOI PHUC PIN (>20%) ---\n");
+          Blynk.logEvent("battery_normal", "Robot da duoc sac. Pin tren 20%!");
+          isBatteryLowState = false;
+          isBatteryCriticalState = false;
+        }
+      }
+    }
+  }
+}

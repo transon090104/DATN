@@ -1,0 +1,657 @@
+#include <SoftwareSerial.h>
+#include <Wire.h>
+#include <Adafruit_INA219.h>
+SoftwareSerial ESP_Serial(8, 7);
+Adafruit_INA219 ina219;
+const int IN1 = A2;
+const int IN2 = 2;
+const int ENA = 5;
+const int IN3 = 13;
+const int IN4 = 4;
+const int ENB = 6;
+const int VACUUM_PIN = 3;
+const int F_TRIG = 11;
+const int F_ECHO = 12;
+const int L_TRIG = 10;
+const int L_ECHO = 9;
+const int R_TRIG = A1;
+const int R_ECHO = A0;
+const int IR_LEFT = 0;
+const int IR_RIGHT = 1;
+const int DEFAULT_LEFT_SPEED = 125;
+const int DEFAULT_RIGHT_SPEED = 90;
+const int DOCK_LEFT_SPEED = 125;
+const int DOCK_RIGHT_SPEED = 90;
+const int AI_TURN_LEFT_SPEED = 125;
+const int AI_TURN_RIGHT_SPEED = 90;
+const int AI_TURN_PULSE_MS = 150;
+const unsigned long CHASE_STEP_RUN_MS =1500;
+const unsigned long CHASE_STEP_STOP_MS = 500;
+const unsigned long DOCK_STEP_RUN_MS = 1200;
+const unsigned long DOCK_STEP_STOP_MS = 500;
+const int DOCK_SCAN_TURN_LEFT_SPEED = 145;
+const int DOCK_SCAN_TURN_RIGHT_SPEED = 100;
+const int DOCK_SCAN_TURN_MS =350;
+const unsigned long DOCK_SCAN_WAIT_MS = 750;
+const int DOCK_MAX_SCANS = 12;
+const int DIST_THRESHOLD = 20;
+const int SIDE_DIST_THRESHOLD = 18;
+const int DOCK_STOP_DIST = 12;
+const int WALL_FRONT_STOP = 24;
+const int WALL_TARGET_MIN = 12;
+const int WALL_TARGET_MAX = 22;
+const int WALL_LOST_DIST = 42;
+const int WALL_CORNER_TURN_MS = 950;
+const int VAC_SPEED_NORMAL = 205;
+const int VAC_SPEED_BOOST = 255;
+const float BAT_MIN_V = 9;
+const float BAT_MAX_V = 12.4;
+enum RobotState {
+ STATE_IDLE,
+ STATE_AUTO,
+ STATE_AI_CHASE,
+ STATE_DOCKING
+};
+RobotState currentState = STATE_IDLE;
+bool zigzagMode = false;
+bool wallFollowMode = false;
+bool hasFoundWall = false;
+bool turnRightNext = true;
+bool isManualSpeed = false;
+bool isBatteryCritical = false;
+int manualDrivePct = 60;
+int manualVacPct = 80;
+int batteryPct = 100;
+float smoothedVolt = -1.0;
+unsigned long moveStartMillis = 0;
+unsigned long lastBatCheck = 0;
+unsigned long lastAiCmdMillis = 0;
+const unsigned long TURN_INTERVAL = 15000;
+const unsigned long AI_TIMEOUT = 1200;
+const int TURN_Z_ANGLE_TIME = 1200;
+char currentAiAction = 'S';
+bool isChaseStepRunning = false;
+unsigned long chaseStepTimer = 0;
+bool dockScanPhase = false;
+bool isDockTurning = false;
+int dockScanCount = 0;
+unsigned long dockPhaseTimer = 0;
+bool isDockStepRunning = false;
+unsigned long dockStepTimer = 0;
+bool dockHadTarget = false;
+const int AVOID_BACK_MS = 450;
+const int AVOID_TURN_MS = 850;
+const int AVOID_UTURN_MS = 1450;
+int getDriveSpeedLeft() {
+ if (!isManualSpeed) return DEFAULT_LEFT_SPEED;
+ return map(manualDrivePct, 0, 100, 0, 130);
+}
+int getDriveSpeedRight() {
+ if (!isManualSpeed) return DEFAULT_RIGHT_SPEED;
+ return map(manualDrivePct, 0, 100, 0, 130);
+}
+void updateVacuumSpeed() {
+ if (currentState == STATE_IDLE || currentState == STATE_DOCKING || isBatteryCritical) {
+ analogWrite(VACUUM_PIN, 0);
+ return;
+ }
+ if (isManualSpeed) {
+ int pwm = map(manualVacPct, 0, 100, 0, 255);
+ analogWrite(VACUUM_PIN, pwm);
+ } else {
+ if (currentState == STATE_AI_CHASE) {
+ analogWrite(VACUUM_PIN, VAC_SPEED_BOOST);
+ } else {
+ analogWrite(VACUUM_PIN, VAC_SPEED_NORMAL);
+ }
+ }
+}
+unsigned int readUltrasonicCm(int trigPin, int echoPin) {
+ digitalWrite(trigPin, LOW);
+ delayMicroseconds(2);
+ digitalWrite(trigPin, HIGH);
+ delayMicroseconds(10);
+ digitalWrite(trigPin, LOW);
+ long duration = pulseIn(echoPin, HIGH, 25000);
+ return (duration == 0) ? 999 : duration / 58;
+}
+void stopMotors() {
+ analogWrite(ENA, 0);
+ analogWrite(ENB, 0);
+ digitalWrite(IN1, LOW);
+ digitalWrite(IN2, LOW);
+ digitalWrite(IN3, LOW);
+ digitalWrite(IN4, LOW);
+}
+void driveForward(int spdL = -1, int spdR = -1) {
+ if (spdL < 0) spdL = getDriveSpeedLeft();
+ if (spdR < 0) spdR = getDriveSpeedRight();
+ digitalWrite(IN1, HIGH);
+ digitalWrite(IN2, LOW);
+ digitalWrite(IN3, HIGH);
+ digitalWrite(IN4, LOW);
+ analogWrite(ENA, spdL);
+ analogWrite(ENB, spdR);
+}
+void driveBackward(int ms) {
+ int spdL = max(getDriveSpeedLeft(), 75);
+ int spdR = max(getDriveSpeedRight(), 75);
+ digitalWrite(IN1, LOW);
+ digitalWrite(IN2, HIGH);
+ digitalWrite(IN3, LOW);
+ digitalWrite(IN4, HIGH);
+ analogWrite(ENA, spdL);
+ analogWrite(ENB, spdR);
+ delay(ms);
+ stopMotors();
+}
+void turnLeft(int ms, int overrideSpdL = -1, int overrideSpdR = -1) {
+ int spdL = (overrideSpdL > 0) ? overrideSpdL : max(getDriveSpeedLeft(), 75);
+ int spdR = (overrideSpdR > 0) ? overrideSpdR : max(getDriveSpeedRight(), 75);
+ digitalWrite(IN1, HIGH);
+ digitalWrite(IN2, LOW);
+ digitalWrite(IN3, LOW);
+ digitalWrite(IN4, HIGH);
+ analogWrite(ENA, spdL);
+ analogWrite(ENB, spdR);
+ delay(ms);
+ stopMotors();
+}
+void turnRight(int ms, int overrideSpdL = -1, int overrideSpdR = -1) {
+ int spdL = (overrideSpdL > 0) ? overrideSpdL : max(getDriveSpeedLeft(), 75);
+ int spdR = (overrideSpdR > 0) ? overrideSpdR : max(getDriveSpeedRight(), 75);
+ digitalWrite(IN1, LOW);
+ digitalWrite(IN2, HIGH);
+ digitalWrite(IN3, HIGH);
+ digitalWrite(IN4, LOW);
+ analogWrite(ENA, spdL);
+ analogWrite(ENB, spdR);
+ delay(ms);
+ stopMotors();
+}
+void triggerDockScanCycle() {
+ stopMotors();
+ isDockStepRunning = false;
+ dockScanPhase = true;
+ isDockTurning = false;
+ dockScanCount = 0;
+ dockPhaseTimer = millis();
+}
+void startDockingSequence() {
+ stopMotors();
+ currentState = STATE_DOCKING;
+ updateVacuumSpeed();
+ currentAiAction = 'S';
+ lastAiCmdMillis = 0;
+ dockHadTarget = false;
+ triggerDockScanCycle();
+}
+bool checkCliffSensors() {
+ bool cliffL = (digitalRead(IR_LEFT) == HIGH);
+ bool cliffR = (digitalRead(IR_RIGHT) == HIGH);
+ if (cliffL || cliffR) {
+ stopMotors();
+ driveBackward(450);
+ if (cliffL && !cliffR) {
+ turnRight(600);
+ } else if (cliffR && !cliffL) {
+ turnLeft(600);
+ } else {
+ turnRight(850);
+ }
+ moveStartMillis = millis();
+ return true;
+ }
+ return false;
+}
+void processESPCommand(char c) {
+ switch (c) {
+ case 'M':
+ if (!isBatteryCritical) {
+ currentState = STATE_AUTO;
+ moveStartMillis = millis();
+ hasFoundWall = false;
+ updateVacuumSpeed();
+ }
+ break;
+ case 'm':
+ currentState = STATE_IDLE;
+ stopMotors();
+ updateVacuumSpeed();
+ break;
+ case 'W':
+ zigzagMode = true;
+ wallFollowMode = false;
+ turnRightNext = true;
+ break;
+ case 'w':
+ zigzagMode = false;
+ break;
+ case 'T':
+ wallFollowMode = true;
+ zigzagMode = false;
+ hasFoundWall = false;
+ break;
+ case 't':
+ wallFollowMode = false;
+ hasFoundWall = false;
+ break;
+ case 'U':
+ isManualSpeed = true;
+ updateVacuumSpeed();
+ break;
+ case 'u':
+ isManualSpeed = false;
+ updateVacuumSpeed();
+ break;
+ case 'S': {
+ int val = ESP_Serial.parseInt();
+ manualDrivePct = constrain(val, 0, 100);
+ break;
+ }
+ case 'P': {
+ int val = ESP_Serial.parseInt();
+ manualVacPct = constrain(val, 0, 100);
+ updateVacuumSpeed();
+ break;
+ }
+ case 'D':
+ if (!isBatteryCritical) {
+ startDockingSequence();
+ }
+ break;
+ case 'd':
+ if (currentState == STATE_DOCKING) {
+ currentState = STATE_IDLE;
+ stopMotors();
+ updateVacuumSpeed();
+ }
+ break;
+ case 'F':
+ case 'L':
+ case 'R':
+ if (currentState == STATE_AUTO || currentState == STATE_AI_CHASE) {
+ bool wasNotChasingForward = (currentState != STATE_AI_CHASE) || (currentAiAction != 'F');
+ currentState = STATE_AI_CHASE;
+ currentAiAction = c;
+ lastAiCmdMillis = millis();
+ moveStartMillis = millis();
+ updateVacuumSpeed();
+ if (c == 'F') {
+ if (wasNotChasingForward) {
+ isChaseStepRunning = true;
+ chaseStepTimer = millis();
+ }
+ } else {
+ stopMotors();
+ isChaseStepRunning = false;
+ }
+ } else if (currentState == STATE_DOCKING) {
+ bool wasScanningOrLost = dockScanPhase || !dockHadTarget || (currentAiAction != 'F');
+ currentAiAction = c;
+ lastAiCmdMillis = millis();
+ dockHadTarget = true;
+ dockScanPhase = false;
+ isDockTurning = false;
+ if (c == 'F') {
+ if (wasScanningOrLost) {
+ isDockStepRunning = true;
+ dockStepTimer = millis();
+ }
+ } else {
+ stopMotors();
+ isDockStepRunning = false;
+ }
+ }
+ break;
+ case 'J':
+ if (currentState == STATE_AUTO || currentState == STATE_AI_CHASE) {
+ stopMotors();
+ isChaseStepRunning = false;
+ driveBackward(AVOID_BACK_MS);
+ turnRight(AVOID_TURN_MS);
+ hasFoundWall = false;
+ currentState = STATE_AUTO;
+ updateVacuumSpeed();
+ moveStartMillis = millis();
+ }
+ break;
+ case 'K':
+ if (currentState == STATE_AUTO || currentState == STATE_AI_CHASE) {
+ stopMotors();
+ isChaseStepRunning = false;
+ driveBackward(AVOID_BACK_MS);
+ turnLeft(AVOID_TURN_MS);
+ hasFoundWall = false;
+ currentState = STATE_AUTO;
+ updateVacuumSpeed();
+ moveStartMillis = millis();
+ }
+ break;
+ case 'H':
+ if (currentState == STATE_AUTO || currentState == STATE_AI_CHASE) {
+ stopMotors();
+ isChaseStepRunning = false;
+ driveBackward(AVOID_BACK_MS);
+ turnRight(AVOID_UTURN_MS);
+ hasFoundWall = false;
+ currentState = STATE_AUTO;
+ updateVacuumSpeed();
+ moveStartMillis = millis();
+ }
+ break;
+ case 'X':
+ if (currentState == STATE_DOCKING) {
+ stopMotors();
+ isDockStepRunning = false;
+ currentState = STATE_IDLE;
+ updateVacuumSpeed();
+ ESP_Serial.println("D0");
+ }
+ break;
+ }
+}
+void handleBattery() {
+ if (millis() - lastBatCheck > 1000) {
+ lastBatCheck = millis();
+ float busVoltage = ina219.getBusVoltage_V();
+ float currentMa = ina219.getCurrent_mA();
+ if (currentMa < 0) currentMa = 0;
+ if (smoothedVolt < 0) {
+ smoothedVolt = busVoltage;
+ } else {
+ smoothedVolt = (smoothedVolt * 0.85) + (busVoltage * 0.15);
+ }
+ float pct = (smoothedVolt - BAT_MIN_V) * 100.0 / (BAT_MAX_V - BAT_MIN_V);
+ batteryPct = constrain((int)pct, 0, 100);
+ ESP_Serial.print("B");
+ ESP_Serial.print(batteryPct);
+ ESP_Serial.print(",");
+ ESP_Serial.print(smoothedVolt, 2);
+ ESP_Serial.print(",");
+ ESP_Serial.println(currentMa, 1);
+ if (batteryPct <= 10) {
+ isBatteryCritical = true;
+ stopMotors();
+ currentState = STATE_IDLE;
+ updateVacuumSpeed();
+ } else if (batteryPct <= 20) {
+ isBatteryCritical = false;
+ if (currentState == STATE_AUTO || currentState == STATE_AI_CHASE) {
+ startDockingSequence();
+ ESP_Serial.println("D1");
+ }
+ } else {
+ isBatteryCritical = false;
+ }
+ }
+}
+void runWallFollowMode(unsigned int f, unsigned int l, unsigned int r) {
+ int spdL = getDriveSpeedLeft();
+ int spdR = getDriveSpeedRight();
+ int turnSpdL = min(130, spdL + 10);
+ int turnSpdR = min(130, spdR + 10);
+ if (f <= WALL_FRONT_STOP || l <= 13) {
+ stopMotors();
+ driveBackward(450);
+ turnLeft(WALL_CORNER_TURN_MS, turnSpdL, turnSpdR);
+ hasFoundWall = true;
+ moveStartMillis = millis();
+ return;
+ }
+ if (!hasFoundWall) {
+ if (r <= 30) {
+ hasFoundWall = true;
+ } else {
+ driveForward(spdL, spdR);
+ }
+ return;
+ }
+ if (r >= 200) {
+ driveForward(spdL, spdR);
+ return;
+ }
+ if (r < WALL_TARGET_MIN) {
+ turnLeft(120, turnSpdL, turnSpdR);
+ } else if (r <= WALL_TARGET_MAX) {
+ driveForward(spdL, spdR);
+ } else if (r <= WALL_LOST_DIST) {
+ driveForward(turnSpdL, max(45, spdR - 30));
+ } else {
+ driveForward(spdL, spdR);
+ delay(250);
+ turnRight(350, turnSpdL, turnSpdR);
+ hasFoundWall = false;
+ moveStartMillis = millis();
+ }
+}
+void runAutoMode(unsigned int f, unsigned int l, unsigned int r) {
+ if (wallFollowMode) {
+ runWallFollowMode(f, l, r);
+ return;
+ }
+ if (zigzagMode) {
+ if (f > DIST_THRESHOLD && l > SIDE_DIST_THRESHOLD && r > SIDE_DIST_THRESHOLD) {
+ driveForward();
+ } else {
+ driveBackward(400);
+ stopMotors();
+ delay(100);
+ if (r <= SIDE_DIST_THRESHOLD) {
+ turnLeft(TURN_Z_ANGLE_TIME);
+ turnRightNext = true;
+ } else if (l <= SIDE_DIST_THRESHOLD) {
+ turnRight(TURN_Z_ANGLE_TIME);
+ turnRightNext = false;
+ } else {
+ if (turnRightNext) {
+ turnRight(TURN_Z_ANGLE_TIME);
+ turnRightNext = false;
+ } else {
+ turnLeft(TURN_Z_ANGLE_TIME);
+ turnRightNext = true;
+ }
+ }
+ moveStartMillis = millis();
+ }
+ } else {
+ if (f > DIST_THRESHOLD && l > SIDE_DIST_THRESHOLD && r > SIDE_DIST_THRESHOLD) {
+ driveForward();
+ } else {
+ if (f <= DIST_THRESHOLD) {
+ driveBackward(400);
+ if (l > r) turnLeft(500);
+ else turnRight(500);
+ } else {
+ if (l <= SIDE_DIST_THRESHOLD) turnRight(400);
+ else if (r <= SIDE_DIST_THRESHOLD) turnLeft(400);
+ }
+ moveStartMillis = millis();
+ }
+ }
+ if (millis() - moveStartMillis >= TURN_INTERVAL) {
+ driveBackward(450);
+ turnRight(1100);
+ moveStartMillis = millis();
+ }
+}
+void runAiChaseMode(unsigned int f) {
+ if (millis() - lastAiCmdMillis > AI_TIMEOUT) {
+ isChaseStepRunning = false;
+ currentState = STATE_AUTO;
+ updateVacuumSpeed();
+ return;
+ }
+ if (f <= DIST_THRESHOLD) {
+ stopMotors();
+ isChaseStepRunning = false;
+ currentState = STATE_AUTO;
+ updateVacuumSpeed();
+ return;
+ }
+ if (currentAiAction == 'F') {
+ if (!isChaseStepRunning) {
+ stopMotors();
+ if (millis() - chaseStepTimer >= CHASE_STEP_STOP_MS) {
+ isChaseStepRunning = true;
+ chaseStepTimer = millis();
+ }
+ } else {
+ if (millis() - chaseStepTimer < CHASE_STEP_RUN_MS) {
+ driveForward();
+ } else {
+ stopMotors();
+ isChaseStepRunning = false;
+ chaseStepTimer = millis();
+ }
+ }
+ } else if (currentAiAction == 'L') {
+ isChaseStepRunning = false;
+ turnLeft(AI_TURN_PULSE_MS, AI_TURN_LEFT_SPEED, AI_TURN_RIGHT_SPEED);
+ currentAiAction = 'S';
+ } else if (currentAiAction == 'R') {
+ isChaseStepRunning = false;
+ turnRight(AI_TURN_PULSE_MS, AI_TURN_LEFT_SPEED, AI_TURN_RIGHT_SPEED);
+ currentAiAction = 'S';
+ } else {
+ stopMotors();
+ isChaseStepRunning = false;
+ }
+}
+void runDockingMode(unsigned int f, unsigned int l, unsigned int r) {
+ if (lastAiCmdMillis > 0 && (millis() - lastAiCmdMillis <= AI_TIMEOUT)) {
+ if (f <= DOCK_STOP_DIST) {
+ stopMotors();
+ isDockStepRunning = false;
+ currentState = STATE_IDLE;
+ updateVacuumSpeed();
+ ESP_Serial.println("D0");
+ return;
+ }
+ if (currentAiAction == 'F') {
+ if (!isDockStepRunning) {
+ stopMotors();
+ if (millis() - dockStepTimer >= DOCK_STEP_STOP_MS) {
+ isDockStepRunning = true;
+ dockStepTimer = millis();
+ }
+ } else {
+ if (millis() - dockStepTimer < DOCK_STEP_RUN_MS) {
+ driveForward(DOCK_LEFT_SPEED, DOCK_RIGHT_SPEED);
+ } else {
+ stopMotors();
+ isDockStepRunning = false;
+ dockStepTimer = millis();
+ }
+ }
+ } else if (currentAiAction == 'L') {
+ isDockStepRunning = false;
+ turnLeft(AI_TURN_PULSE_MS, AI_TURN_LEFT_SPEED, AI_TURN_RIGHT_SPEED);
+ currentAiAction = 'S';
+ } else if (currentAiAction == 'R') {
+ isDockStepRunning = false;
+ turnRight(AI_TURN_PULSE_MS, AI_TURN_LEFT_SPEED, AI_TURN_RIGHT_SPEED);
+ currentAiAction = 'S';
+ } else {
+ stopMotors();
+ isDockStepRunning = false;
+ }
+ return;
+ }
+ if (dockHadTarget && !dockScanPhase) {
+ dockHadTarget = false;
+ triggerDockScanCycle();
+ }
+ if (dockScanPhase) {
+ if (!isDockTurning) {
+ stopMotors();
+ if (millis() - dockPhaseTimer >= DOCK_SCAN_WAIT_MS) {
+ if (dockScanCount < DOCK_MAX_SCANS) {
+ isDockTurning = true;
+ dockPhaseTimer = millis();
+ dockScanCount++;
+ } else {
+ dockScanPhase = false;
+ moveStartMillis = millis();
+ }
+ }
+ } else {
+ if (millis() - dockPhaseTimer < DOCK_SCAN_TURN_MS) {
+ digitalWrite(IN1, LOW);
+ digitalWrite(IN2, HIGH);
+ digitalWrite(IN3, HIGH);
+ digitalWrite(IN4, LOW);
+ analogWrite(ENA, DOCK_SCAN_TURN_LEFT_SPEED);
+ analogWrite(ENB, DOCK_SCAN_TURN_RIGHT_SPEED);
+ } else {
+ stopMotors();
+ isDockTurning = false;
+ dockPhaseTimer = millis();
+ }
+ }
+ return;
+ }
+ if (f > DIST_THRESHOLD && l > SIDE_DIST_THRESHOLD && r > SIDE_DIST_THRESHOLD) {
+ driveForward(DOCK_LEFT_SPEED, DOCK_RIGHT_SPEED);
+ } else {
+ stopMotors();
+ if (l > SIDE_DIST_THRESHOLD && l >= r) {
+ turnLeft(350, AI_TURN_LEFT_SPEED, AI_TURN_RIGHT_SPEED);
+ } else if (r > SIDE_DIST_THRESHOLD) {
+ turnRight(350, AI_TURN_LEFT_SPEED, AI_TURN_RIGHT_SPEED);
+ } else {
+ turnRight(450, AI_TURN_LEFT_SPEED, AI_TURN_RIGHT_SPEED);
+ }
+ }
+ if (millis() - moveStartMillis >= TURN_INTERVAL) {
+ triggerDockScanCycle();
+ }
+}
+void setup() {
+ ESP_Serial.begin(9600);
+ ESP_Serial.setTimeout(50);
+ ina219.begin();
+ pinMode(IN1, OUTPUT);
+ pinMode(IN2, OUTPUT);
+ pinMode(ENA, OUTPUT);
+ pinMode(IN3, OUTPUT);
+ pinMode(IN4, OUTPUT);
+ pinMode(ENB, OUTPUT);
+ pinMode(VACUUM_PIN, OUTPUT);
+ pinMode(F_TRIG, OUTPUT);
+ pinMode(F_ECHO, INPUT);
+ pinMode(L_TRIG, OUTPUT);
+ pinMode(L_ECHO, INPUT);
+ pinMode(R_TRIG, OUTPUT);
+ pinMode(R_ECHO, INPUT);
+ pinMode(IR_LEFT, INPUT);
+ pinMode(IR_RIGHT, INPUT);
+ stopMotors();
+ analogWrite(VACUUM_PIN, 0);
+}
+void loop() {
+ while (ESP_Serial.available()) {
+ processESPCommand(ESP_Serial.read());
+ }
+ handleBattery();
+ if (currentState == STATE_IDLE || isBatteryCritical) {
+ return;
+ }
+ unsigned int distF = readUltrasonicCm(F_TRIG, F_ECHO);
+ unsigned int distL = readUltrasonicCm(L_TRIG, L_ECHO);
+ unsigned int distR = readUltrasonicCm(R_TRIG, R_ECHO);
+ switch (currentState) {
+ case STATE_AUTO:
+ runAutoMode(distF, distL, distR);
+ break;
+ case STATE_AI_CHASE:
+ runAiChaseMode(distF);
+ break;
+ case STATE_DOCKING:
+ runDockingMode(distF, distL, distR);
+ break;
+ default:
+ stopMotors();
+ break;
+ }
+}
